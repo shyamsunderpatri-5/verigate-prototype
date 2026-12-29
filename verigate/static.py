@@ -519,7 +519,4 @@ def run_gate_plugins(gates, ctx_factory, profile: str = "dev") -> dict:
     else:
         for g in order:
             results[g.id] = run_one(g)[1]
-    status = core.Status(core.exit_code([r.status for r in results.values()]) == 0 and "pass" or
-                         next(iter([r.status for r in results.values() if r.status != core.Status.PASS]),
-                              core.Status.PASS))
     return {"results": results, "exit_code": core.exit_code([r.status for r in results.values()])}

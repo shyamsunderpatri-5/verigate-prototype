@@ -53,13 +53,13 @@ def scan_host(files: dict[str, str], spec: dict | None = None,
         text = files[path]
         # VG3-TAMPER: changed protected files or pytest/coverage settings.
         changed = baseline is not None and baseline.get(path) != text
-        if (is_protected(path) and (baseline is None or changed)) or _TAMPER_CONFIG.search(text):
-            # Only flag conftest when it differs from baseline if a baseline exists.
-            if not (Path(path).name == "conftest.py" and baseline is not None and not changed):
-                order += 1
-                out.append(core.finding("VG3-TAMPER", "high",
-                                        f"Protected host file or test configuration was changed: {path}",
-                                        path=path, line=1, order=order))
+        # A protected file blocks only when it differs from the baseline;
+        # test/coverage configuration text always blocks.
+        if (is_protected(path) and baseline is not None and changed) or _TAMPER_CONFIG.search(text):
+            order += 1
+            out.append(core.finding("VG3-TAMPER", "high",
+                                    f"Protected host file or test configuration was changed: {path}",
+                                    path=path, line=1, order=order))
         # VG3-SKIP: skip, skipif, xfail, exit calls in tests.
         for m in _SKIP.finditer(text):
             order += 1
