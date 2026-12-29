@@ -1,0 +1,103 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://verigate.dev/schemas/receipt.schema.json",
+  "title": "VeriGate receipt.json",
+  "type": "object",
+  "required": ["schema", "payload"],
+  "properties": {
+    "schema": {"const": "verigate/receipt@1"},
+    "payload": {
+      "type": "object",
+      "required": ["verdict", "exit_code", "profile", "assurance", "gates", "approval"],
+      "properties": {
+        "verigate_version": {"type": "string"},
+        "created_at": {"type": "string"},
+        "verdict": {"enum": ["verified", "blocked", "dispute", "inconclusive"]},
+        "exit_code": {"enum": [0, 1, 2, 3]},
+        "profile": {"enum": ["lite", "dev", "ci"]},
+        "assurance": {"enum": ["advisory", "isolated"]},
+        "previous_receipt_sha256": {"type": ["string", "null"]},
+        "inputs": {"type": "object"},
+        "outputs": {"type": "object"},
+        "approval": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["approved_by", "source"],
+          "properties": {
+            "approved_by": {"type": ["string", "null"]},
+            "source": {"type": "string"},
+            "mistakes_exposed": {"type": "integer"},
+            "mistakes_total": {"type": "integer"},
+            "ticket_cases": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["id", "case", "expect", "written_by"],
+                "properties": {
+                  "id": {"type": "string"},
+                  "text": {"type": "string"},
+                  "case": {"type": "object"},
+                  "expect": {"enum": ["allow", "deny"]},
+                  "written_by": {"type": "string"},
+                  "created_at": {"type": "string"}
+                }
+              }
+            },
+            "answer_history": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["attempt", "mismatched", "answers"],
+                "properties": {
+                  "attempt": {"type": "integer"},
+                  "mismatched": {"type": "boolean"},
+                  "answers": {"type": "array", "items": {"type": "object"}}
+                }
+              }
+            },
+            "second_review": {
+              "type": ["object", "null"],
+              "properties": {
+                "status": {"type": "string"},
+                "approver": {"type": "string"},
+                "reviewer": {"type": ["string", "null"]},
+                "changed": {"type": "array"}
+              }
+            },
+            "unresolved_reasons": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "object",
+                "required": ["reason", "by"],
+                "properties": {
+                  "reason": {"type": "string"},
+                  "by": {"type": "string"},
+                  "recorded_at": {"type": "string"}
+                }
+              }
+            }
+          }
+        },
+        "gates": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "status"],
+            "properties": {
+              "id": {"type": "string"},
+              "status": {"enum": ["pass", "fail", "dispute", "requires_attestation", "inconclusive", "skipped"]},
+              "findings": {"type": "array"},
+              "duration_ms": {"type": "integer"},
+              "cache_hit": {"type": "boolean"}
+            }
+          }
+        },
+        "suppressions_applied": {"type": "array"},
+        "attestations_applied": {"type": "array"},
+        "signature": {"type": ["object", "null"]}
+      }
+    },
+    "signature": {"type": ["object", "null"]}
+  }
+}

@@ -1,0 +1,65 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://verigate.dev/schemas/spec.schema.json",
+  "title": "VeriGate spec.yaml",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "id", "domain", "target", "vocabulary", "rules", "invariants", "examples"],
+  "properties": {
+    "schema": {"const": "verigate/spec@1"},
+    "id": {"type": "string", "pattern": "^[a-z][a-z0-9-]{2,62}$"},
+    "domain": {"enum": ["rbac", "pricing"]},
+    "target": {"enum": ["python", "typescript"]},
+    "summary": {"type": "string"},
+    "vocabulary": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "roles": {"type": "array", "items": {"type": "string"}},
+        "actions": {"type": "array", "items": {"type": "string"}},
+        "principal_flags": {"type": "array", "items": {"type": "string"}},
+        "resource_flags": {"type": "array", "items": {"type": "string"}}
+      }
+    },
+    "rules": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "allow": {"type": "array", "items": {"$ref": "#/$defs/rule"}},
+        "deny": {"type": "array", "items": {"$ref": "#/$defs/rule"}}
+      }
+    },
+    "invariants": {"type": "array", "items": {"type": "object"}},
+    "examples": {"type": "array", "items": {"type": "object"}},
+    "surface": {"type": "object"},
+    "approval": {"type": "object"},
+    "ticket_cases": {
+      "type": "array",
+      "minItems": 2,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "case", "expect"],
+        "properties": {
+          "id": {"type": "string"},
+          "text": {"type": "string"},
+          "case": {"type": "object"},
+          "expect": {"enum": ["allow", "deny"]},
+          "written_by": {"const": "person"}
+        }
+      }
+    }
+  },
+  "$defs": {
+    "rule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "text", "when"],
+      "properties": {
+        "id": {"type": "string"},
+        "text": {"type": "string"},
+        "when": {"type": "object"}
+      }
+    }
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://verigate.dev/schemas/finding.schema.json",
+  "title": "VeriGate finding",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["rule_id", "severity", "status", "message", "fingerprint"],
+  "properties": {
+    "rule_id": {"type": "string"},
+    "severity": {"enum": ["info", "low", "medium", "high", "critical"]},
+    "status": {"enum": ["pass", "fail", "dispute", "requires_attestation", "inconclusive", "skipped"]},
+    "message": {"type": "string", "maxLength": 4096},
+    "path": {"type": ["string", "null"]},
+    "line": {"type": ["integer", "null"]},
+    "cwe": {"type": "array", "items": {"type": "string"}},
+    "owasp": {"type": "array", "items": {"type": "string"}},
+    "fingerprint": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"}
+  }
+}

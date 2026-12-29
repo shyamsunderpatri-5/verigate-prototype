@@ -43,3 +43,13 @@ surface:
     - {method: PATCH,  path: "/documents/{doc_id}", action: edit}
     - {method: DELETE, path: "/documents/{doc_id}", action: delete}
   protected_paths: ["tests/verigate/**"]
+# P1-SPEC-11: ticket cases are written by a person before the agent drafts
+# the spec. The judge keeps its own copy in the judge store; edits to this
+# block in a draft change nothing.
+ticket_cases:
+  - {id: T1, text: "An editor can edit a document they own in their own tenant.",
+     case: {action: edit, roles: [editor], same_tenant: true, is_owner: true, suspended: false, locked: false},
+     expect: allow, written_by: person}
+  - {id: T2, text: "An editor cannot edit a document they do not own.",
+     case: {action: edit, roles: [editor], same_tenant: true, is_owner: false, suspended: false, locked: false},
+     expect: deny, written_by: person}
