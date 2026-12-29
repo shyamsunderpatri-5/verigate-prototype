@@ -192,14 +192,103 @@ def _check_questions(spec: dict, limit: int = 2) -> list[dict]:
     return out[:limit]
 
 
+# ---------- P1-SPEC-07: second reading of the English ----------
+
+SECOND_READING_SKIPPED = "skipped"
+
+
+def second_reading_prompt(spec: dict, cases: list[dict]) -> str:
+    """English-only prompt: rule text and cases, no rule conditions and no draft."""
+    lines = ["Read the English rules and answer each case with allow or deny."]
+    lines.append("Allow rules:")
+    for r in spec["rules"]["allow"]:
+        lines.append(f"- {r['id']}: {r['text']}")
+    lines.append("Deny rules:")
+    for r in spec["rules"]["deny"]:
+        lines.append(f"- {r['id']}: {r['text']}")
+    for inv in spec.get("invariants", []):
+        lines.append(f"- Invariant {inv['id']} ({inv['kind']}): {inv['text']}")
+    v = spec.get("vocabulary", {})
+    lines.append("Actions: " + ", ".join(v.get("actions", [])))
+    lines.append("Roles: " + ", ".join(v.get("roles", [])))
+    lines.append("Cases in order (JSON):")
+    lines.append(json.dumps([vg.show(c) for c in cases]))
+    lines.append('Return only JSON: {"answers": ["allow" or "deny", ...]}')
+    return "\n".join(lines)
+
+
+def parse_second_reading(text: str, count: int) -> list[bool] | None:
+    """Parse the second reading. Returns one bool per case, or None."""
+    if not isinstance(text, str):
+        return None
+    raw = text.strip()
+    if raw.startswith("```"):
+        raw = raw.strip("`")
+        raw = raw.split("\n", 1)[1] if "\n" in raw else raw
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return None
+    if isinstance(data, dict):
+        items = data.get("answers")
+        if items is None and isinstance(data.get("rows"), list):
+            items = [r.get("answer") if isinstance(r, dict) else r for r in data["rows"]]
+    else:
+        items = data
+    if not isinstance(items, list) or len(items) != count:
+        return None
+    out = []
+    for item in items:
+        if isinstance(item, bool):
+            out.append(item)
+        elif isinstance(item, str) and item.strip().lower() in ("allow", "deny"):
+            out.append(item.strip().lower() == "allow")
+        else:
+            return None
+    return out
+
+
+def run_second_reading(spec: dict, cases: list[dict], reader, driver_name: str | None = None) -> tuple[dict, set[str]]:
+    """Ask a second model to read the English. Returns (record, differing keys)."""
+    if reader is None:
+        return SECOND_READING_SKIPPED, set()
+    prompt = second_reading_prompt(spec, cases)
+    try:
+        raw = reader(prompt)
+    except Exception as exc:  # unavailable or broken driver never blocks approval
+        return {"status": "unavailable", "driver": driver_name,
+                "reason": str(exc)[:200]}, set()
+    if raw is None or not str(raw).strip():
+        return {"status": "unavailable", "driver": driver_name,
+                "reason": "no second reading returned"}, set()
+    answers = parse_second_reading(raw, len(cases))
+    if answers is None:
+        return {"status": "invalid_response", "driver": driver_name,
+                "reason": "could not parse the second reading"}, set()
+    disagreements = []
+    for case, answer in zip(cases, answers):
+        want = vg.decide(spec, case)
+        if answer != want:
+            disagreements.append({"case": vg.show(case), "case_key": picker.case_key(case),
+                                  "reading": "allow" if answer else "deny",
+                                  "spec": "allow" if want else "deny"})
+    record = {"status": "used", "driver": driver_name, "cases_read": len(cases),
+              "disagreements": disagreements}
+    return record, {d["case_key"] for d in disagreements}
+
+
 def build_questions(spec: dict, exclude=(), limit: int = 5,
-                    rng: random.Random | None = None) -> list[dict]:
+                    rng: random.Random | None = None, priority_keys=()) -> list[dict]:
     """Rule questions plus two check questions at random positions.
 
-    The public view has no expected answer and no rule text.
+    Rows whose second reading differs (priority_keys) are asked first among
+    the rule questions. The public view has no expected answer and no rule text.
     """
     rng = rng or random.Random()
-    total, picked, _, _ = picker.choose(spec, limit, exclude=exclude)
+    pool = max(limit * 3, limit) if priority_keys else limit
+    total, picked, _, _ = picker.choose(spec, pool, exclude=exclude)
+    if priority_keys:
+        picked = sorted(picked, key=lambda p: 0 if picker.case_key(normalise_case(p[0])) in priority_keys else 1)[:limit]
     qs = []
     for shown, expected, _hits in picked:
         case = normalise_case(shown)
@@ -244,7 +333,8 @@ class ApprovalFlow:
 
     def __init__(self, spec: dict, store: Store, *, profile: str = "lite",
                  approver: str = "person", limit: int = 5,
-                 rng: random.Random | None = None):
+                 rng: random.Random | None = None,
+                 second_reader=None, driver_name: str | None = None):
         self.spec = spec
         self.store = store
         self.profile = profile
@@ -254,7 +344,16 @@ class ApprovalFlow:
         self.attempt_no = len(store.data["attempts"]) + 1
         # After a mismatch, the retry asks fresh questions (P1-SPEC-16).
         exclude = store.failed_question_keys() if store.data["attempts"] else set()
-        self._questions = build_questions(spec, exclude=exclude, limit=limit, rng=self.rng)
+        priority: set[str] = set()
+        if second_reader is None:
+            self._second_reading = SECOND_READING_SKIPPED
+        else:
+            pool = picker.choose(spec, max(limit * 3, limit), exclude=exclude)[1]
+            pool_cases = [normalise_case(shown) for shown, _expected, _hits in pool]
+            self._second_reading, priority = run_second_reading(
+                spec, pool_cases, second_reader, driver_name)
+        self._questions = build_questions(spec, exclude=exclude, limit=limit,
+                                          rng=self.rng, priority_keys=priority)
         self._answers: list[str] = []
         self.done = False
 
@@ -308,12 +407,14 @@ class ApprovalFlow:
             "completed_at": _now(),
             "mismatched": mismatched,
             "check_failed": check_failed,
+            "second_reading": copy.deepcopy(self._second_reading),
             "questions": [{"kind": q["kind"], "case": q["case"],
                            "case_key": q["case_key"]} for q in self._questions],
             "answers": [{k: r[k] for k in ("question_id", "kind", "case", "answer",
                                             "expected", "match", "deciding_rules")}
                         for r in rows],
         }
+        self.store.data["second_reading"] = copy.deepcopy(self._second_reading)
         self.store.record_attempt(attempt)
 
         if mismatched:
@@ -323,6 +424,7 @@ class ApprovalFlow:
                 "mismatched": True,
                 "check_failed": check_failed,
                 "attempt": self.attempt_no,
+                "second_reading": copy.deepcopy(self._second_reading),
                 "revealed": rows,
                 "message": ("check question failed: allow-all or deny-all answers stop approval"
                             if check_failed else
@@ -338,6 +440,7 @@ class ApprovalFlow:
                 "mismatched": False,
                 "unresolved_blockers": blockers,
                 "attempt": self.attempt_no,
+                "second_reading": copy.deepcopy(self._second_reading),
                 "revealed": rows,
                 "message": "approval refused: failed ticket case(s) need a fix or a recorded reason",
             }
@@ -384,6 +487,7 @@ class ApprovalFlow:
             "approved": approved,
             "mismatched": False,
             "attempt": self.attempt_no,
+            "second_reading": copy.deepcopy(self._second_reading),
             "revealed": rows,
             "changed": changed,
             "second_review": second_review,
@@ -430,5 +534,6 @@ def approval_receipt_payload(store: Store, spec: dict) -> dict:
             for a in data["attempts"]
         ],
         "second_review": copy.deepcopy(data.get("second_review")),
+        "second_reading": copy.deepcopy(data.get("second_reading", SECOND_READING_SKIPPED)),
         "unresolved_reasons": copy.deepcopy(data["unresolved_reasons"]),
     }

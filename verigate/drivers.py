@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import vg
+from . import core
 
 
 @dataclass
@@ -150,6 +151,28 @@ class AcpDriver:
                 text = result["output"]
         return text
 
+    def read(self, prompt: str) -> str | None:
+        """English-only reading for P1-SPEC-07, same isolation as a draft."""
+        if not self.available():
+            return None
+        scratch = Path(tempfile.mkdtemp(prefix="verigate-acp-read-"))
+        env = {"PATH": os.environ.get("PATH", ""), "SYSTEMROOT": os.environ.get("SYSTEMROOT", "")}
+        proc = None
+        try:
+            proc = subprocess.Popen(self.command, cwd=scratch, stdin=subprocess.PIPE,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    text=True, env=env)
+            return self._session(proc, None, prompt, scratch) or None
+        except Exception:
+            return None
+        finally:
+            if proc and proc.poll() is None:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            shutil.rmtree(scratch, ignore_errors=True)
+
     def _refuse(self, proc, msg: dict) -> None:
         method = str(msg.get("method", ""))
         rid = msg.get("id")
@@ -217,3 +240,153 @@ class ApiDriver:
             return make_result(spec, None, "api", f"{exc}; template used")
         # The optional SDK is not installed here: report a clear fallback.
         return make_result(spec, None, "api", "api endpoint unavailable in this build; template used")
+
+    def read(self, prompt: str) -> str | None:
+        """English-only reading (P1-SPEC-07). No SDK endpoint in this build."""
+        return None
+
+
+# ---------- cli driver (P1-DRAFT-06) ----------
+
+CLI_AGENTS = ("codex", "claude", "cursor", "antigravity", "gemini", "opencode")
+_CLI_EXE = {"codex": "codex", "claude": "claude", "cursor": "agent",
+            "antigravity": "agy", "gemini": "gemini", "opencode": "opencode"}
+ANTIGRAVITY_MAX_PROMPT_BYTES = 30000
+
+ANTIGRAVITY_DENY = {
+    "permissions": {
+        "deny": ["*", "read_file", "write_file", "edit_file", "run_command",
+                 "web_fetch", "web_search", "mcp"],
+    }
+}
+OPENCODE_DENY = {
+    "$schema": "https://opencode.ai/config.json",
+    "permission": {"*": "deny", "read": "deny", "edit": "deny", "bash": "deny",
+                   "webfetch": "deny", "task": "deny"},
+}
+
+
+def _cli_env() -> dict:
+    """Keep only basic OS variables so the agent uses its own sign-in."""
+    keep = ("PATH", "PATHEXT", "SYSTEMROOT", "COMSPEC", "HOME", "USERPROFILE",
+            "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP")
+    return {k: os.environ[k] for k in keep if k in os.environ}
+
+
+def cli_argv(agent: str, prompt: str, scratch: str | Path) -> tuple[list[str], str | None]:
+    """Build the exact read-only/no-tool command from PRD section 9.
+
+    Returns (argv, stdin_text). Antigravity gets the prompt as an argument.
+    """
+    scratch = Path(scratch)
+    if agent == "codex":
+        return ["codex", "exec", "--sandbox", "read-only", "--skip-git-repo-check",
+                "--ephemeral", "--ignore-user-config", "--ignore-rules", "-"], prompt
+    if agent == "claude":
+        return ["claude", "-p", "--tools", "", "--strict-mcp-config"], prompt
+    if agent == "cursor":
+        return ["agent", "-p", "--mode", "ask", "--sandbox", "enabled", "--trust"], prompt
+    if agent == "antigravity":
+        settings = scratch / "antigravity-deny.json"
+        settings.write_text(json.dumps(ANTIGRAVITY_DENY, indent=2), encoding="utf-8")
+        return ["agy", "--mode", "plan", "--sandbox", "--disable-slash-commands",
+                "--settings", str(settings), "-p", prompt], None
+    if agent == "gemini":
+        return ["gemini", "--approval-mode", "plan", "--sandbox"], prompt
+    if agent == "opencode":
+        (scratch / "opencode.jsonc").write_text(json.dumps(OPENCODE_DENY, indent=2), encoding="utf-8")
+        return ["opencode", "run"], prompt
+    raise ValueError(f"unknown cli agent {agent!r}")
+
+
+class CliDriver:
+    """Optional cli driver (P1-DRAFT-06): empty scratch folder, read-only/no tools.
+
+    Missing, hung or signed-out agents fall back to template with a reason.
+    An empty stdout from an agent that exits 0 also falls back, with a record.
+    """
+
+    def __init__(self, agent: str = "codex", *, timeout_s: int = 60, executable=None):
+        if agent not in CLI_AGENTS:
+            raise ValueError(f"unknown cli agent {agent!r}")
+        self.agent = agent
+        self.timeout_s = timeout_s
+        self.executable = executable  # optional path or argv prefix for tests
+
+    def available(self) -> bool:
+        if self.executable:
+            first = self.executable[0] if isinstance(self.executable, (list, tuple)) else self.executable
+            return bool(shutil.which(first) or Path(first).exists())
+        return bool(shutil.which(_CLI_EXE[self.agent]))
+
+    def _argv(self, prompt: str, scratch: Path) -> tuple[list[str], str | None]:
+        argv, stdin = cli_argv(self.agent, prompt, scratch)
+        if self.executable:
+            prefix = list(self.executable) if isinstance(self.executable, (list, tuple)) else [self.executable]
+            argv = prefix + argv[1:]
+        return argv, stdin
+
+    def _run(self, prompt: str) -> tuple[str | None, str | None]:
+        """Return (stdout_text, failure_reason). Never raises for agent faults."""
+        if not self.available():
+            return None, f"{self.agent} CLI not found; template used"
+        if self.agent == "antigravity" and len(prompt.encode("utf-8")) > ANTIGRAVITY_MAX_PROMPT_BYTES:
+            return None, "prompt is too large for antigravity CLI; template used"
+        scratch = Path(tempfile.mkdtemp(prefix="verigate-cli-"))
+        proc = None
+        try:
+            argv, stdin = self._argv(prompt, scratch)
+            proc = subprocess.Popen(
+                argv, cwd=str(scratch), env=_cli_env(), text=True,
+                stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            try:
+                out, err = proc.communicate(input=stdin, timeout=self.timeout_s)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                try:
+                    proc.communicate(timeout=5)
+                except Exception:
+                    pass
+                return None, f"{self.agent} CLI timed out after {self.timeout_s}s; template used"
+            if proc.returncode != 0:
+                detail = core.redact((err or "").strip().splitlines()[0] if (err or "").strip() else "")
+                return None, (f"{self.agent} CLI exited {proc.returncode} (signed out or failed)"
+                              + (f": {detail[:160]}" if detail else "") + "; template used")
+            text = out or ""
+            if not text.strip():
+                return None, f"{self.agent} CLI exited 0 but returned an empty draft; template used"
+            return text, None
+        except Exception as exc:
+            return None, f"{self.agent} CLI failed: {core.redact(str(exc))[:160]}; template used"
+        finally:
+            if proc and proc.poll() is None:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            shutil.rmtree(scratch, ignore_errors=True)
+
+    def draft(self, spec: dict, prompt: str) -> DraftResult:
+        text, reason = self._run(prompt)
+        return make_result(spec, text, "cli", reason)
+
+    def read(self, prompt: str) -> str | None:
+        """English-only reading for P1-SPEC-07 using the same isolated run."""
+        text, _reason = self._run(prompt)
+        return text
+
+
+def second_reader(driver):
+    """Return a callable(prompt)->str for a configured cli, acp or api driver.
+
+    No driver means the approval record says "skipped".
+    """
+    if driver is None:
+        return None
+    read = getattr(driver, "read", None)
+    if callable(read):
+        return read
+    if callable(driver):
+        return driver
+    return None

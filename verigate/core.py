@@ -163,6 +163,7 @@ RULE_META: dict[str, dict[str, tuple[str, ...]]] = {
     "VG8-LEAK": {"cwe": ("CWE-639",), "owasp": ("A01:2025", "API1:2023")},
     "VG8-SCHEMA": {"cwe": ("CWE-1059",), "owasp": ("API9:2023",)},
     "VG8-5XX": {"cwe": ("CWE-209",), "owasp": ("API2:2023",)},
+    "VG8-NUCLEI": {"cwe": (), "owasp": ()},
     "VG9-MUTATION": {"cwe": (), "owasp": ()},
 }
 
@@ -299,7 +300,8 @@ TICKET_KEYS = {"id", "text", "case", "expect", "written_by"}
 
 RECEIPT_APPROVAL_KEYS = {
     "approved_by", "source", "mistakes_exposed", "mistakes_total",
-    "ticket_cases", "answer_history", "second_review", "unresolved_reasons",
+    "ticket_cases", "answer_history", "second_review", "second_reading",
+    "unresolved_reasons",
 }
 
 
