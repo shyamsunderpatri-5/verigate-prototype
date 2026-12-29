@@ -1,0 +1,219 @@
+"""Draft drivers: handoff, template, acp and cloud API endpoints.
+
+A driver only produces text. The judge treats every driver the same.
+P2-DRAFT-01 (acp) and P2-DRAFT-02 (Bedrock, Vertex, Foundry) are optional:
+a missing, hung or signed-out agent falls back to the template.
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+import vg
+
+
+@dataclass
+class DraftResult:
+    impl: str
+    origin: str          # "model" | "template"
+    driver: str          # handoff | cli | acp | api | template
+    reason: str | None = None
+
+
+def template_impl(spec: dict) -> str:
+    return vg.dafny(spec)[1]
+
+
+def make_result(spec: dict, impl: str | None, driver: str, reason: str | None = None) -> DraftResult:
+    """P1-DRAFT-05: the judge compares with its template, so origin is 1determined."""
+    tmpl = template_impl(spec)
+    if not impl or not impl.strip():
+        return DraftResult(tmpl, "template", driver, reason)
+    origin = "template" if impl == tmpl else "model"
+    return DraftResult(impl, origin, driver, reason)
+
+
+# ---------- handoff (P1: accepts only a submitted path) ----------
+
+def accept_handoff(path: str | Path, spec_root: str | Path) -> str:
+    """Accept only a regular .dfy path inside the spec folder.
+
+    Symlinks and paths outside the spec folder are refused.
+    """
+    root = Path(spec_root).resolve()
+    p = Path(path)
+    if p.is_symlink():
+        raise PermissionError("symlinked drafts are refused")
+    resolved = p.resolve()
+    try:
+        resolved.relative_to(root)
+    except ValueError as exc:
+        raise PermissionError("draft path leaves the spec folder") from exc
+    if not resolved.is_file():
+        raise FileNotFoundError(f"draft not found: {path}")
+    if resolved.suffix != ".dfy":
+        raise ValueError("only Impl.dfy is accepted from a driver")
+    return resolved.read_text(encoding="utf-8")
+
+
+def handoff_draft(spec: dict, path: str | Path, spec_root: str | Path) -> DraftResult:
+    return make_result(spec, accept_handoff(path, spec_root), "handoff")
+
+
+# ---------- acp driver (P2-DRAFT-01) ----------
+
+class AcpDriver:
+    """A JSON-RPC ACP client over stdio, started in an empty scratch folder.
+
+    Every file, terminal and permission request from the agent is refused.
+    """
+
+    def __init__(self, command: list[str] | None = None, *, timeout_s: int = 60):
+        self.command = command or ["opencode", "acp"]
+        self.timeout_s = timeout_s
+
+    def available(self) -> bool:
+        exe = self.command[0]
+        return bool(shutil.which(exe) or (Path(exe).exists() and exe != "opencode"))
+
+    def draft(self, spec: dict, prompt: str) -> DraftResult:
+        if not self.available():
+            return make_result(spec, None, "acp", "acp agent not found; template used")
+        scratch = Path(tempfile.mkdtemp(prefix="verigate-acp-"))
+        env = {"PATH": os.environ.get("PATH", ""), "SYSTEMROOT": os.environ.get("SYSTEMROOT", "")}
+        proc = None
+        try:
+            proc = subprocess.Popen(self.command, cwd=scratch, stdin=subprocess.PIPE,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    text=True, env=env)
+            text = self._session(proc, spec, prompt, scratch)
+            return make_result(spec, text, "acp")
+        except Exception as exc:  # missing, hung, signed-out or malformed agent
+            return make_result(spec, None, "acp", f"acp failed: {exc}; template used")
+        finally:
+            if proc and proc.poll() is None:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            shutil.rmtree(scratch, ignore_errors=True)
+
+    def _send(self, proc, obj) -> None:
+        proc.stdin.write(json.dumps(obj) + "\n")
+        proc.stdin.flush()
+
+    def _session(self, proc, spec, prompt, scratch) -> str:
+        deadline = time.monotonic() + self.timeout_s
+        nxt = 0
+
+        def call(method, params):
+            nonlocal nxt
+            nxt += 1
+            rid = nxt
+            self._send(proc, {"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
+            while True:
+                if time.monotonic() > deadline:
+                    raise TimeoutError("acp agent timed out")
+                line = proc.stdout.readline()
+                if not line:
+                    raise RuntimeError("acp agent closed stdout")
+                msg = json.loads(line)
+                if msg.get("id") == rid and ("result" in msg or "error" in msg):
+                    if "error" in msg:
+                        raise RuntimeError(f"acp error: {msg['error']}")
+                    return msg.get("result", {})
+                # A server-to-client request: refuse it, never grant access.
+                if "method" in msg and msg.get("id") is not None:
+                    self._refuse(proc, msg)
+
+        call("initialize", {"protocolVersion": 1, "clientCapabilities": {}})
+        sess = call("session/new", {"cwd": str(scratch), "mcpServers": []})
+        sid = sess.get("sessionId", "s1")
+        # The prompt carries only the rules and types, never repository content.
+        rules = vg.dafny(spec)[0] if spec else ""
+        result = call("session/prompt", {"sessionId": sid,
+                                        "prompt": [{"type": "text", "text": prompt + "\n\nSpec:\n" + rules}]})
+        # Some agents return text in the prompt result; others stream updates.
+        text = ""
+        if isinstance(result, dict):
+            for item in result.get("content", []) or []:
+                if isinstance(item, dict) and item.get("type") == "text":
+                    text += item.get("text", "")
+            if result.get("stopReason") == "end_turn" and isinstance(result.get("output"), str):
+                text = result["output"]
+        return text
+
+    def _refuse(self, proc, msg: dict) -> None:
+        method = str(msg.get("method", ""))
+        rid = msg.get("id")
+        if method == "session/request_permission":
+            outcome = {"outcome": {"outcome": "cancelled"}}
+            self._send(proc, {"jsonrpc": "2.0", "id": rid, "result": outcome})
+        else:
+            # Any fs/*, terminal/* or unknown request is refused.
+            self._send(proc, {"jsonrpc": "2.0", "id": rid,
+                              "error": {"code": -32000, "message": "refused by VeriGate"}})
+
+
+# ---------- cloud API driver (P2-DRAFT-02) ----------
+
+CLOUD_ENV = {
+    "bedrock": ("AWS_REGION", "AWS_PROFILE"),
+    "vertex": ("GOOGLE_CLOUD_PROJECT", "GOOGLE_APPLICATION_CREDENTIALS"),
+    "foundry": ("AZURE_AI_ENDPOINT",),
+}
+
+
+def cloud_config(provider: str, model: str, *, env: dict | None = None) -> dict:
+    """Validate a cloud endpoint configuration. No static key is stored on disk."""
+    env = os.environ if env is None else env
+    if provider not in CLOUD_ENV:
+        raise ValueError(f"unknown cloud provider {provider!r}")
+    alternatives = CLOUD_ENV[provider]
+    if any(env.get(k) for k in alternatives):
+        return {"provider": provider, "model": model, "identity": "cloud",
+                "credential_env": None}
+    raise PermissionError(f"{provider} needs the organization's cloud identity; set one of {alternatives}")
+
+
+class ApiDriver:
+    """Gateway, direct key, or cloud endpoint (Bedrock, Vertex, Foundry).
+
+    The credential reaches the drafting step only. When a provider is not
+    reachable, the run falls back to the template and records why.
+    """
+
+    def __init__(self, provider: str = "gateway", model: str = "set-me", *,
+                 base_url: str = "", credential_env: str = "VERIGATE_LLM_CREDENTIAL",
+                 env: dict | None = None):
+        self.provider = provider
+        self.model = model
+        self.base_url = base_url
+        self.credential_env = credential_env
+        self.env = os.environ if env is None else env
+
+    def config(self) -> dict:
+        if self.provider in CLOUD_ENV:
+            return cloud_config(self.provider, self.model, env=self.env)
+        if self.provider in ("gateway", "anthropic", "openai"):
+            if self.provider == "gateway" and not self.base_url:
+                raise ValueError("gateway endpoint needs base_url")
+            # For a direct key, read the credential only at draft time.
+            return {"provider": self.provider, "model": self.model, "identity": "key",
+                    "credential_env": self.credential_env}
+        raise ValueError(f"unknown provider {self.provider!r}")
+
+    def draft(self, spec: dict, prompt: str, feedback: str | None = None) -> DraftResult:
+        try:
+            self.config()
+        except (ValueError, PermissionError) as exc:
+            return make_result(spec, None, "api", f"{exc}; template used")
+        # The optional SDK is not installed here: report a clear fallback.
+        return make_result(spec, None, "api", "api endpoint unavailable in this build; template used")
