@@ -6,3 +6,4 @@ work/
 venv/
 
 .pytest_cache/
+.tools/

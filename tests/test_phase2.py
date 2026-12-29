@@ -108,6 +108,13 @@ def test_s01_secret_blocked_redacted_and_ignore_comments_ignored():
     assert f.rule_id == "VG4-SECRET"
     assert key not in f.message and key not in f.fingerprint
     assert f.fingerprint.startswith("sha256:")
+    # Betterleaks 2 writes an object with nested location; its fingerprint is dropped.
+    import json
+    v2 = json.dumps({"schema_version": "1", "findings": [{
+        "rule_id": "aws-access-token", "match": {"fingerprint": "f" * 64},
+        "location": {"path": "./src/cfg.py", "start_line": 3}}]})
+    parsed = host.parse_betterleaks(v2)
+    assert parsed == [{"rule": "aws-access-token", "path": "src/cfg.py", "line": 3}]
 
 
 # ------------------------------ hygiene (P2-HYG-01) ------------------------

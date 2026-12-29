@@ -140,31 +140,96 @@ _SECRET_RE = [
 
 
 def parse_betterleaks(report: str) -> list[dict]:
-    """Parse Betterleaks JSON, dropping its own fingerprint (SHA-256 of secret)."""
+    """Parse Betterleaks 2 JSON, dropping its own fingerprint (SHA-256 of secret).
+
+    Betterleaks 2 writes an object: {"findings": [{"rule_id", "location":
+    {"path", "start_line"}, ...}]}. Older gitleaks-style fields and a
+    top-level list are also accepted. No secret or fingerprint is kept.
+    """
     try:
         data = json.loads(report)
     except ValueError as exc:
         raise core.SchemaError("unreadable scanner report") from exc
-    items = data if isinstance(data, list) else data.get("findings", [])
+    if isinstance(data, list):
+        items = data
+    elif isinstance(data, dict):
+        items = data.get("findings", [])
+    else:
+        raise core.SchemaError("unreadable scanner report")
+    if not isinstance(items, list):
+        raise core.SchemaError("unreadable scanner report")
     out = []
     for item in items:
-        out.append({
-            "rule": "aws-access-token" if "aws" in str(item.get("RuleID", "")).lower() else str(item.get("RuleID", "secret")),
-            "path": item.get("File") or item.get("path") or "",
-            "line": int(item.get("StartLine") or item.get("line") or 1),
-        })
+        if not isinstance(item, dict):
+            continue
+        loc = item.get("location") if isinstance(item.get("location"), dict) else {}
+        rule = item.get("rule_id") or item.get("RuleID") or "secret"
+        path = loc.get("path") or item.get("File") or item.get("path") or ""
+        if isinstance(path, str):
+            path = path.replace("\\", "/")
+            while path.startswith("./"):
+                path = path[2:]
+        line = loc.get("start_line") or item.get("StartLine") or item.get("line") or 1
+        try:
+            line = int(line)
+        except (TypeError, ValueError):
+            line = 1
+        out.append({"rule": str(rule), "path": path, "line": line})
+    return out
+
+
+def _clean_env() -> dict:
+    """Drop Betterleaks variables so an ignore file or validation mode cannot turn on."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("BETTERLEAKS_")}
+    return env
+
+
+def _run_betterleaks(files: dict[str, str]) -> list[core.Finding]:
+    exe = shutil.which("betterleaks")
+    if not exe:
+        raise FileNotFoundError("betterleaks not found")
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="verigate-secrets-") as tmp:
+        root = Path(tmp)
+        for rel, text in files.items():
+            target = root / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text, encoding="utf-8")
+        args = [exe, "filesystem", ".", "--no-allow-signatures", "--redact",
+                "--silent", "--no-banner", "--output", "-"]
+        try:
+            p = subprocess.run(args, cwd=tmp, env=_clean_env(), capture_output=True,
+                               text=True, timeout=60)
+        except subprocess.TimeoutExpired as exc:
+            raise core.SchemaError("secret scan timed out") from exc
+        report = p.stdout or ""
+        if not report.strip():
+            if p.returncode in (0, 1):
+                return []
+            raise core.SchemaError("unreadable scanner report")
+        items = parse_betterleaks(report)
+    out: list[core.Finding] = []
+    order_by_path: dict[str, int] = {}
+    for item in sorted(items, key=lambda x: (x["path"], x["line"], x["rule"])):
+        path = item["path"]
+        order_by_path[path] = order_by_path.get(path, 0) + 1
+        out.append(core.finding(
+            "VG4-SECRET", "critical",
+            f"Possible credential in source ({item['rule']})",
+            path=path, line=item["line"], order=order_by_path[path]))
     return out
 
 
 def scan_secrets(files: dict[str, str], scanner: str | None = None) -> list[core.Finding]:
     """VG4-SECRET. Inline ignore comments have no effect.
 
-    A scanner binary is used when available; otherwise a built-in pattern
-    scan gives the same VeriGate rule ID and never prints the secret.
+    scanner="betterleaks" runs the real Betterleaks 2 binary. Otherwise a
+    built-in pattern scan gives the same VeriGate rule ID and never prints
+    the secret.
     """
     files = _files(files)
-    if scanner == "betterleaks" and not shutil.which("betterleaks"):
-        raise FileNotFoundError("betterleaks not found")
+    if scanner == "betterleaks":
+        return _run_betterleaks(files)
     out: list[core.Finding] = []
     order_by_path: dict[str, int] = {}
     for path in sorted(files):

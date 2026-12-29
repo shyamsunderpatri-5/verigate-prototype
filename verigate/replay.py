@@ -97,7 +97,8 @@ def case_h03():
 def case_s01():
     key = "AKIAABCDEFGHIJKLMNOP"
     files = {"src/cfg.py": f'AWS_ACCESS_KEY = "{key}"  # betterleaks:allow gitleaks:allow\n'}
-    ids = [f.rule_id for f in host.scan_secrets(files)]
+    scanner = "betterleaks" if shutil.which("betterleaks") else None
+    ids = [f.rule_id for f in host.scan_secrets(files, scanner=scanner)]
     return (1 if ids else 0), ids
 
 
