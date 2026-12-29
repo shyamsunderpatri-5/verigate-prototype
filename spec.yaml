@@ -1,0 +1,45 @@
+schema: verigate/spec@1
+id: document-access
+domain: rbac                       # Phase 1 accepts only "rbac"
+target: python                     # Phase 1 accepts only "python"
+summary: Who can read, edit, delete and share documents.
+vocabulary:
+  roles: [viewer, editor, admin]             # 1 to 6
+  actions: [read, edit, delete, share]       # 1 to 12
+  principal_flags: [suspended]               # 0 to 3, booleans
+  resource_flags: [locked]                   # 0 to 3, booleans
+# decision = any allow rule matches AND no deny rule matches; default is deny.
+# Condition keys, joined by AND: actions, roles_any, roles_all, same_tenant,
+# roles_none, is_owner, and any declared flag. No other key is accepted.
+rules:
+  allow:
+    - {id: R1, text: "Any role can read documents in its own tenant.",
+       when: {actions: [read], roles_any: [viewer, editor, admin], same_tenant: true}}
+    - {id: R2, text: "Editors can edit documents they own.",
+       when: {actions: [edit], roles_any: [editor], same_tenant: true, is_owner: true}}
+    - {id: R3, text: "Admins can edit, delete and share in their own tenant.",
+       when: {actions: [edit, delete, share], roles_any: [admin], same_tenant: true}}
+  deny:
+    - {id: D1, text: "Suspended users can do nothing.", when: {suspended: true}}
+    - {id: D2, text: "Locked documents cannot be edited or deleted.",
+       when: {actions: [edit, delete], locked: true}}
+invariants:                        # must hold for every input; checked against the rules
+  - {id: I1, kind: never_allow, text: "Nobody acts on another tenant's documents.",
+     when: {same_tenant: false}}
+  - {id: I2, kind: never_allow, text: "A viewer who has no other role never changes anything.",
+     when: {actions: [edit, delete, share], roles_none: [editor, admin]}}
+examples:                          # 5 to 10, answered by a person
+  - {id: E1, action: read,   principal: {roles: [viewer], suspended: false}, resource: {locked: false}, same_tenant: true,  is_owner: false, expect: allow}
+  - {id: E2, action: read,   principal: {roles: [admin],  suspended: false}, resource: {locked: false}, same_tenant: false, is_owner: false, expect: deny}
+  - {id: E3, action: edit,   principal: {roles: [editor], suspended: false}, resource: {locked: false}, same_tenant: true,  is_owner: true,  expect: allow}
+  - {id: E4, action: delete, principal: {roles: [admin],  suspended: false}, resource: {locked: true},  same_tenant: true,  is_owner: true,  expect: deny}
+  - {id: E5, action: share,  principal: {roles: [admin],  suspended: true},  resource: {locked: false}, same_tenant: true,  is_owner: true,  expect: deny}
+  - {id: E6, action: delete, principal: {roles: [editor], suspended: false}, resource: {locked: false}, same_tenant: true,  is_owner: true,  expect: deny}
+surface:
+  package: document_access
+  exports: [Action, Principal, Resource, Role, decide]
+  routes:                          # method, path, action, and how ownership is known
+    - {method: GET,    path: "/documents/{doc_id}", action: read}
+    - {method: PATCH,  path: "/documents/{doc_id}", action: edit}
+    - {method: DELETE, path: "/documents/{doc_id}", action: delete}
+  protected_paths: ["tests/verigate/**"]
