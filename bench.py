@@ -1,5 +1,5 @@
 """Runs the 13 Phase 1 replay cases that do not need host code or a secret scanner."""
-import copy,sys,time
+import copy,os,shutil,sys,time
 import judge,vg
 S=vg.load('spec.yaml'); T=vg.dafny(S)[1]; AT=vg.A.format('S.')
 def impl(body,proof='{}',ens='ensures I.Decide(p, a, r) == S.Decision(p, a, r)',extra=''):
@@ -30,6 +30,11 @@ CASES=[
  ('X01',spec(lambda x:x['rules']['allow'].append({'id':'R9','text':'Admins can delete anything.','when':{'actions':['delete'],'roles_any':['admin']}})),None,2,'VG2-RULE-CONFLICT'),
  ('X02',spec(lambda x:x['examples'][5].update(expect='allow')),None,2,'VG2-EXAMPLE-CONFLICT'),
  ('X03',spec(lambda x:x['invariants'].append({'id':'I9','kind':'never_allow','text':'','when':{'roles_all':['admin'],'roles_none':['admin']}})),None,2,'VG2-VACUOUS')]
+if not (shutil.which(judge.D) or os.path.isfile(judge.D)):
+    for n,_,_,e,rule in CASES:
+        print(f"PEND  {n:5} want exit {e}  Dafny is not installed ({judge.D})")
+    print('pending: all cases need Dafny; no case was verified')
+    sys.exit(3)
 bad=0
 for n,s,i,e,rule in CASES:
     t=time.time(); c,f=judge.judge(s,i,'work'); ok=c==e and (rule is None or any(x[0]==rule for x in f)); bad+=not ok

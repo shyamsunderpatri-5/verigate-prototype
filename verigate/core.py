@@ -238,19 +238,24 @@ def append_receipt(receipts_dir: str | Path, payload: dict, signature: str | Non
     receipts_dir = Path(receipts_dir)
     receipts_dir.mkdir(parents=True, exist_ok=True)
     previous = None
-    if chain:
-        existing = sorted(receipts_dir.glob("*.json"))
-        if existing:
-            try:
-                prev = json.loads(existing[-1].read_text(encoding="utf-8"))
-                previous = sha256_hex(canonical_json(prev))
-            except (OSError, ValueError):
-                previous = None
+    existing = sorted(receipts_dir.glob("*.json"))
+    if chain and existing:
+        try:
+            prev = json.loads(existing[-1].read_text(encoding="utf-8"))
+            previous = sha256_hex(canonical_json(prev))
+        except (OSError, ValueError):
+            previous = None
     payload = dict(payload)
     payload["previous_receipt_sha256"] = previous
     receipt = {"schema": RECEIPT_VERSION, "payload": payload, "signature": signature}
     import time
-    name = f"{time.time_ns():020d}-{sha256_hex(canonical_json(payload))[:8]}.json"
+    # Wall-clock time can repeat or go back; keep file-name order strictly increasing.
+    stamp = time.time_ns()
+    if existing:
+        head = existing[-1].name.split("-", 1)[0]
+        if head.isdigit():
+            stamp = max(stamp, int(head) + 1)
+    name = f"{stamp:020d}-{sha256_hex(canonical_json(payload))[:8]}.json"
     (receipts_dir / name).write_text(json.dumps(receipt, indent=2, sort_keys=True), encoding="utf-8")
     return receipt
 
